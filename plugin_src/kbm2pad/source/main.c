@@ -25,7 +25,7 @@
 attr_public const char* g_pluginName = "kbm2pad";
 attr_public const char* g_pluginDesc = "USB keyboard and mouse as a gamepad";
 attr_public const char* g_pluginAuth = "Sacksofon";
-attr_public u32 g_pluginVersion = 0x00000100;  // 1.00
+attr_public u32 g_pluginVersion = 0x00000101;  // 1.01
 
 #define KBM_INI GOLDHEN_PATH "/kbm2pad.ini"
 #define KBM_LOG GOLDHEN_PATH "/kbm2pad.log"
@@ -133,8 +133,12 @@ static int g_enable_keyboard = 1;
 static int g_sens = 60;     // decimas: 60 = cuentas del raton x 6.0 hacia el stick
 static int g_dzcomp = 0;    // se suma a la inclinacion del stick para saltar la zona muerta del juego
 static int g_active = 1;    // F10 lo alterna
+static int g_stage = 0;     // diagnostico: -1 sin hooks, 0 solo hook, 1 cargar libs, 2 abrir raton, 3 abrir teclado, 4 completo
+static int g_ini_loaded = 0;
 
 static void load_ini(void) {
+    if (g_ini_loaded) return;
+    g_ini_loaded = 1;
     FILE* f = fopen(KBM_INI, "r");
     if (!f) {
         kbm_log("sin %s: valores por defecto", KBM_INI);
@@ -150,9 +154,10 @@ static void load_ini(void) {
         else if (!strcmp(line, "enableKeyboard")) g_enable_keyboard = v;
         else if (!strcmp(line, "sensitivity")) g_sens = v;
         else if (!strcmp(line, "deadzoneComp")) g_dzcomp = v;
+        else if (!strcmp(line, "stage")) g_stage = v;
     }
     fclose(f);
-    kbm_log("ini: mouse=%d teclado=%d sens=%d dzcomp=%d", g_enable_mouse, g_enable_keyboard, g_sens, g_dzcomp);
+    kbm_log("ini: stage=%d mouse=%d teclado=%d sens=%d dzcomp=%d", g_stage, g_enable_mouse, g_enable_keyboard, g_sens, g_dzcomp);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -161,6 +166,7 @@ static void load_ini(void) {
 static int load_lib(const char* name) {
     char path[256];
     int h = 0;
+    kbm_log("-> carga %s", name);
     snprintf(path, sizeof(path), "/%s/common/lib/%s", sceKernelGetFsSandboxRandomWord(), name);
     int rc = sys_dynlib_load_prx(path, &h);
     if (h == 0) {
@@ -171,16 +177,24 @@ static int load_lib(const char* name) {
 }
 
 static int g_libs_ready = 0;
+static int g_opened_once = 0;
 static int g_user = -1;
+static int g_user_got = 0;
 static int g_mouse = -1;
 static int g_kb = -1;
+static int g_mouse_inited = 0;
+static int g_kb_inited = 0;
 static int g_reopen = 0;
 
+// Fase "1": solo cargar las librerias y resolver los simbolos (sin llamar a ninguna funcion de ellas)
 static void load_libs(void) {
     g_libs_ready = 1;
-    // Por si el juego no las tenia cargadas: ids de modulo de sistema (raton 0xA9, teclado 0x106)
-    kbm_log("sysmodule mouse=0x%x kb=0x%x", (unsigned)sceSysmoduleLoadModule(0xA9),
-            (unsigned)sceSysmoduleLoadModule(0x106));
+    kbm_log("-> sysmodule 0xA9 (raton)");
+    int r1 = sceSysmoduleLoadModule(0xA9);
+    kbm_log("<- sysmodule 0xA9 = 0x%x", (unsigned)r1);
+    kbm_log("-> sysmodule 0x106 (teclado)");
+    int r2 = sceSysmoduleLoadModule(0x106);
+    kbm_log("<- sysmodule 0x106 = 0x%x", (unsigned)r2);
 
     int hu = load_lib("libSceUserService.sprx");
     if (hu) sys_dynlib_dlsym(hu, "sceUserServiceGetInitialUser", &p_userInitial);
@@ -191,7 +205,6 @@ static void load_libs(void) {
         sys_dynlib_dlsym(hm, "sceMouseOpen", &p_mouseOpen);
         sys_dynlib_dlsym(hm, "sceMouseRead", &p_mouseRead);
         kbm_log("mouse syms: init=%p open=%p read=%p", (void*)p_mouseInit, (void*)p_mouseOpen, (void*)p_mouseRead);
-        if (p_mouseInit) kbm_log("sceMouseInit = 0x%x", (unsigned)p_mouseInit());
     }
     int hk = load_lib("libSceKeyboard.sprx");
     if (hk) {
@@ -199,30 +212,50 @@ static void load_libs(void) {
         sys_dynlib_dlsym(hk, "sceKeyboardOpen", &p_kbOpen);
         sys_dynlib_dlsym(hk, "sceKeyboardReadState", &p_kbRead);
         kbm_log("kb syms: init=%p open=%p read=%p", (void*)p_kbInit, (void*)p_kbOpen, (void*)p_kbRead);
-        if (p_kbInit) kbm_log("sceKeyboardInit = 0x%x", (unsigned)p_kbInit());
     }
-    if (p_userInitial) {
-        int u = -1;
-        int rc = p_userInitial(&u);
-        kbm_log("GetInitialUser rc=0x%x user=%d", (unsigned)rc, u);
-        g_user = u;
-    }
+    kbm_log("fase 1 (cargar libs) completa");
 }
 
+// Fases 2 y 3: Init + Open (raton y teclado por separado)
 static void open_devices(void) {
+    if (!g_user_got) {
+        g_user_got = 1;
+        if (p_userInitial) {
+            int u = -1;
+            kbm_log("-> sceUserServiceGetInitialUser");
+            int rc = p_userInitial(&u);
+            kbm_log("<- GetInitialUser rc=0x%x user=%d", (unsigned)rc, u);
+            g_user = u;
+        }
+    }
     const int users[4] = {g_user, 0xFE, -1, 0};  // 0xFE = "todos los usuarios", como en psbrowser
-    if (g_enable_mouse && g_mouse < 0 && p_mouseOpen) {
+
+    if (g_stage >= 2 && g_enable_mouse && p_mouseOpen) {
+        if (!g_mouse_inited && p_mouseInit) {
+            g_mouse_inited = 1;
+            kbm_log("-> sceMouseInit");
+            int rc = p_mouseInit();
+            kbm_log("<- sceMouseInit = 0x%x", (unsigned)rc);
+        }
         MouseOpenParam prm = {1, {0}};
         for (int i = 0; i < 4 && g_mouse < 0; i++) {
+            kbm_log("-> sceMouseOpen(user=%d)", users[i]);
             int h = p_mouseOpen(users[i], 0, 0, &prm);
-            kbm_log("sceMouseOpen(user=%d) = 0x%x", users[i], (unsigned)h);
+            kbm_log("<- sceMouseOpen = 0x%x", (unsigned)h);
             if (h >= 0) g_mouse = h;
         }
     }
-    if (g_enable_keyboard && g_kb < 0 && p_kbOpen) {
+    if (g_stage >= 3 && g_enable_keyboard && p_kbOpen) {
+        if (!g_kb_inited && p_kbInit) {
+            g_kb_inited = 1;
+            kbm_log("-> sceKeyboardInit");
+            int rc = p_kbInit();
+            kbm_log("<- sceKeyboardInit = 0x%x", (unsigned)rc);
+        }
         for (int i = 0; i < 4 && g_kb < 0; i++) {
+            kbm_log("-> sceKeyboardOpen(user=%d)", users[i]);
             int h = p_kbOpen(users[i], 0, 0, NULL);
-            kbm_log("sceKeyboardOpen(user=%d) = 0x%x", users[i], (unsigned)h);
+            kbm_log("<- sceKeyboardOpen = 0x%x", (unsigned)h);
             if (h >= 0) g_kb = h;
         }
     }
@@ -249,17 +282,24 @@ static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v
 static volatile int g_busy = 0;
 static int g_f10_prev = 0;
 static unsigned g_calls = 0;
+static int g_first_mouse_read = 1;
+static int g_first_kb_read = 1;
 
 static void poll_inputs(KbmOut* o) {
     memset(o, 0, sizeof(*o));
-    if (!g_libs_ready) {
-        load_ini();
-        load_libs();
-        open_devices();
-    } else if ((g_mouse < 0 || g_kb < 0) && ++g_reopen >= 240) {
-        g_reopen = 0;  // dispositivo conectado mas tarde
-        open_devices();
+    if (g_stage < 1) return;  // fase 0: solo el hook, sin tocar nada mas
+
+    if (!g_libs_ready) load_libs();
+    if (g_stage >= 2) {
+        if (!g_opened_once) {
+            g_opened_once = 1;
+            open_devices();
+        } else if ((g_mouse < 0 || g_kb < 0) && ++g_reopen >= 240) {
+            g_reopen = 0;  // dispositivo conectado mas tarde
+            open_devices();
+        }
     }
+    if (g_stage < 4) return;  // hasta la fase 3 no se lee ni se mezcla nada
     g_calls++;
 
     int dx = 0, dy = 0, wheel = 0;
@@ -268,7 +308,12 @@ static void poll_inputs(KbmOut* o) {
         for (int i = 0; i < 16; i++) {
             MouseData m;
             memset(&m, 0, sizeof(m));
+            if (g_first_mouse_read) kbm_log("-> primera lectura sceMouseRead");
             int n = p_mouseRead(g_mouse, &m, 1);
+            if (g_first_mouse_read) {
+                g_first_mouse_read = 0;
+                kbm_log("<- sceMouseRead = %d", n);
+            }
             if (n <= 0) break;
             dx += m.x;
             dy += m.y;
@@ -280,7 +325,15 @@ static void poll_inputs(KbmOut* o) {
     KeyboardData kd;
     int have_kb = 0;
     memset(&kd, 0, sizeof(kd));
-    if (g_kb >= 0 && p_kbRead && p_kbRead(g_kb, &kd) == 0 && kd.connected) have_kb = 1;
+    if (g_kb >= 0 && p_kbRead) {
+        if (g_first_kb_read) kbm_log("-> primera lectura sceKeyboardReadState");
+        int krc = p_kbRead(g_kb, &kd);
+        if (g_first_kb_read) {
+            g_first_kb_read = 0;
+            kbm_log("<- sceKeyboardReadState = 0x%x conectado=%d count=%d", (unsigned)krc, kd.connected, kd.count);
+        }
+        if (krc == 0 && kd.connected) have_kb = 1;
+    }
 
     if (have_kb) {
         const int f10 = key_down(&kd, HID_F10);
@@ -395,21 +448,28 @@ int32_t scePadRead_hook(int32_t handle, ScePadData* pData, int32_t num) {
 // ------------------------------------------------------------------------------------------------
 s32 attr_public plugin_load(s32 argc, const char* argv[]) {
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
+    kbm_log("== plugin_load v1.01 ==");
     boot_ver();
 
     struct proc_info procInfo;
     if (sys_sdk_proc_info(&procInfo) == 0) {
-        kbm_log("kbm2pad v1.00 en proceso %s titleid=%s (KBM_EXT_STYLE=%d)", procInfo.name, procInfo.titleid,
-                KBM_EXT_STYLE);
+        kbm_log("proceso %s titleid=%s (KBM_EXT_STYLE=%d)", procInfo.name, procInfo.titleid, KBM_EXT_STYLE);
+    }
+    load_ini();
+    if (g_stage < 0) {
+        kbm_log("stage=-1: el plugin carga pero NO instala hooks");
+        return 0;
     }
 
     char module[256];
     snprintf(module, sizeof(module), "/%s/common/lib/%s", sceKernelGetFsSandboxRandomWord(), "libScePad.sprx");
     int h = 0;
+    kbm_log("-> carga libScePad");
     sys_dynlib_load_prx(module, &h);
-    kbm_log("libScePad handle=%d", h);
+    kbm_log("<- libScePad handle=%d", h);
 
 #if KBM_EXT_STYLE
+    kbm_log("-> parches Ext");
     scePadReadExtPatcher = (Patcher*)malloc(sizeof(Patcher));
     scePadReadStateExtPatcher = (Patcher*)malloc(sizeof(Patcher));
     Patcher_Construct(scePadReadExtPatcher);
@@ -418,11 +478,15 @@ s32 attr_public plugin_load(s32 argc, const char* argv[]) {
     Patcher_Install_Patch(scePadReadExtPatcher, (uint64_t)scePadReadExt, xor_ecx_ecx, sizeof(xor_ecx_ecx));
     uint8_t xor_edx_edx[5] = {0x31, 0xD2, 0x90, 0x90, 0x90};
     Patcher_Install_Patch(scePadReadStateExtPatcher, (uint64_t)scePadReadStateExt, xor_edx_edx, sizeof(xor_edx_edx));
+    kbm_log("<- parches Ext");
 #endif
 
+    kbm_log("-> HOOK32 scePadRead");
     HOOK32(scePadRead);
+    kbm_log("<- HOOK32 scePadRead");
+    kbm_log("-> HOOK32 scePadReadState");
     HOOK32(scePadReadState);
-    kbm_log("hooks instalados");
+    kbm_log("<- HOOK32 scePadReadState; hooks instalados");
     NotifyStatic(TEX_ICON_SYSTEM, "kbm2pad cargado (F10 = on/off)");
     return 0;
 }
