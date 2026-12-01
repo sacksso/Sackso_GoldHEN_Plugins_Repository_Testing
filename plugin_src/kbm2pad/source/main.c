@@ -15,17 +15,14 @@
 #include <string.h>
 #include "pad.h"
 
-// 0: hook "normal" con HOOK_CONTINUE (como button_swap). 1: el estilo exacto de gamepad_helper, que llama a
-// scePadReadExt/scePadReadStateExt y parchea su entrada. Si el 0 no dispara el hook en tu firmware, compila con
-// KBM_EXT_STYLE=1 (make ... EXTRAFLAGS+=-DKBM_EXT_STYLE=1) y prueba de nuevo.
-#ifndef KBM_EXT_STYLE
-#define KBM_EXT_STYLE 0
-#endif
+// Estilo de hook, elegido en el .ini con ext=0/1 (sin recompilar):
+//  ext=1 (por defecto): el patron exacto de gamepad_helper: se llama a scePadReadExt/scePadReadStateExt y se parchea su entrada.
+//  ext=0: hook "normal" con HOOK_CONTINUE (trampolin del SDK), como button_swap.
 
 attr_public const char* g_pluginName = "kbm2pad";
 attr_public const char* g_pluginDesc = "USB keyboard and mouse as a gamepad";
 attr_public const char* g_pluginAuth = "Sacksofon";
-attr_public u32 g_pluginVersion = 0x00000101;  // 1.01
+attr_public u32 g_pluginVersion = 0x00000102;  // 1.02
 
 #define KBM_INI GOLDHEN_PATH "/kbm2pad.ini"
 #define KBM_LOG GOLDHEN_PATH "/kbm2pad.log"
@@ -33,10 +30,9 @@ attr_public u32 g_pluginVersion = 0x00000101;  // 1.01
 HOOK_INIT(scePadRead);
 HOOK_INIT(scePadReadState);
 
-#if KBM_EXT_STYLE
 static Patcher* scePadReadExtPatcher;
 static Patcher* scePadReadStateExtPatcher;
-#endif
+static int g_ext = 1;
 
 extern int sceSysmoduleLoadModule(uint16_t id);
 
@@ -155,9 +151,10 @@ static void load_ini(void) {
         else if (!strcmp(line, "sensitivity")) g_sens = v;
         else if (!strcmp(line, "deadzoneComp")) g_dzcomp = v;
         else if (!strcmp(line, "stage")) g_stage = v;
+        else if (!strcmp(line, "ext")) g_ext = v;
     }
     fclose(f);
-    kbm_log("ini: stage=%d mouse=%d teclado=%d sens=%d dzcomp=%d", g_stage, g_enable_mouse, g_enable_keyboard, g_sens, g_dzcomp);
+    kbm_log("ini: ext=%d stage=%d mouse=%d teclado=%d sens=%d dzcomp=%d", g_ext, g_stage, g_enable_mouse, g_enable_keyboard, g_sens, g_dzcomp);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -416,11 +413,8 @@ static void apply(ScePadData* d, int n) {
 static int g_hook_seen = 0;
 
 int32_t scePadReadState_hook(int32_t handle, ScePadData* pData) {
-#if KBM_EXT_STYLE
-    int ret = scePadReadStateExt(handle, pData);
-#else
-    int ret = HOOK_CONTINUE(scePadReadState, int (*)(int32_t, ScePadData*), handle, pData);
-#endif
+    int ret = g_ext ? scePadReadStateExt(handle, pData)
+                    : HOOK_CONTINUE(scePadReadState, int (*)(int32_t, ScePadData*), handle, pData);
     if (!(g_hook_seen & 1)) {
         g_hook_seen |= 1;
         kbm_log("hook scePadReadState DISPARADO (ret=%d)", ret);
@@ -430,11 +424,8 @@ int32_t scePadReadState_hook(int32_t handle, ScePadData* pData) {
 }
 
 int32_t scePadRead_hook(int32_t handle, ScePadData* pData, int32_t num) {
-#if KBM_EXT_STYLE
-    int ret = scePadReadExt(handle, pData, num);
-#else
-    int ret = HOOK_CONTINUE(scePadRead, int (*)(int32_t, ScePadData*, int32_t), handle, pData, num);
-#endif
+    int ret = g_ext ? scePadReadExt(handle, pData, num)
+                    : HOOK_CONTINUE(scePadRead, int (*)(int32_t, ScePadData*, int32_t), handle, pData, num);
     if (!(g_hook_seen & 2)) {
         g_hook_seen |= 2;
         kbm_log("hook scePadRead DISPARADO (ret=%d)", ret);
@@ -448,12 +439,12 @@ int32_t scePadRead_hook(int32_t handle, ScePadData* pData, int32_t num) {
 // ------------------------------------------------------------------------------------------------
 s32 attr_public plugin_load(s32 argc, const char* argv[]) {
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
-    kbm_log("== plugin_load v1.01 ==");
+    kbm_log("== plugin_load v1.02 ==");
     boot_ver();
 
     struct proc_info procInfo;
     if (sys_sdk_proc_info(&procInfo) == 0) {
-        kbm_log("proceso %s titleid=%s (KBM_EXT_STYLE=%d)", procInfo.name, procInfo.titleid, KBM_EXT_STYLE);
+        kbm_log("proceso %s titleid=%s ", procInfo.name, procInfo.titleid);
     }
     load_ini();
     if (g_stage < 0) {
@@ -468,7 +459,7 @@ s32 attr_public plugin_load(s32 argc, const char* argv[]) {
     sys_dynlib_load_prx(module, &h);
     kbm_log("<- libScePad handle=%d", h);
 
-#if KBM_EXT_STYLE
+    if (g_ext) {
     kbm_log("-> parches Ext");
     scePadReadExtPatcher = (Patcher*)malloc(sizeof(Patcher));
     scePadReadStateExtPatcher = (Patcher*)malloc(sizeof(Patcher));
@@ -479,7 +470,9 @@ s32 attr_public plugin_load(s32 argc, const char* argv[]) {
     uint8_t xor_edx_edx[5] = {0x31, 0xD2, 0x90, 0x90, 0x90};
     Patcher_Install_Patch(scePadReadStateExtPatcher, (uint64_t)scePadReadStateExt, xor_edx_edx, sizeof(xor_edx_edx));
     kbm_log("<- parches Ext");
-#endif
+    } else {
+        kbm_log("ext=0: sin parches Ext, hook con trampolin");
+    }
 
     kbm_log("-> HOOK32 scePadRead");
     HOOK32(scePadRead);
